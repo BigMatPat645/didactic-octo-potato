@@ -1,0 +1,208 @@
+local HttpService = game:GetService("HttpService")
+local InsertService = game:GetService("InsertService")
+ 
+local Properties = {
+	Part = {"Name", "Position", "Size", "Orientation", "Color", "Anchored", "CanCollide", "Transparency", "Material"},
+	MeshPart = {"Name", "Position", "Size", "Orientation", "Color", "Anchored", "CanCollide", "Transparency", "Material", "MeshId", "TextureID"},
+	StringValue = {"Name", "Value"},
+	NumberValue = {"Name", "Value"},
+	Model = {"Name"},
+	Folder = {"Name"},
+}
+ 
+local function Serialize(value, prop)
+	if prop == "Color" and typeof(value) == "Color3" then
+		return {R = value.R, G = value.G, B = value.B}
+	elseif prop == "Material" and typeof(value) == "EnumItem" then
+		return tostring(value.Name)
+	elseif typeof(value) == "Vector3" then
+		return {X = value.X, Y = value.Y, Z = value.Z}
+	elseif prop == "MeshId" or prop == "TextureID" then
+		return tostring(value)
+	end
+	return value
+end
+ 
+local function InitProps(objects, plotPos)
+	local tableToSave = {}
+	for _, obj in pairs(objects) do
+		local class = obj.ClassName
+		if not Properties[class] then
+			warn("Serializing: No properties defined for class '" .. tostring(class) .. "'")
+			continue
+		end
+		local t = tableToSave[class]
+		if not t then
+			tableToSave[class] = {}
+			t = tableToSave[class]
+		end
+		local add = {}
+		for _, prop in pairs(Properties[class]) do
+			if prop == "Position" and obj.Position then
+				local relPos = obj.Position - plotPos
+				add[prop] = {X = relPos.X, Y = relPos.Y, Z = relPos.Z}
+			else
+				add[prop] = Serialize(obj[prop], prop)
+			end
+		end
+		local children = obj:GetChildren()
+		if #children > 0 then
+			add["Children"] = InitProps(children, plotPos)
+		end
+		table.insert(t, add)
+	end
+	return tableToSave
+end
+ 
+local module = {}
+ 
+function module.Encode(objects, plotPos)
+	local propsTable = InitProps(objects, plotPos)
+	local success, result = pcall(function()
+		return HttpService:JSONEncode(propsTable)
+	end)
+	if not success then
+		warn("Failed to encode plot data to JSON: " .. tostring(result))
+		return ""
+	end
+	return result
+end
+ 
+local function ConvertProperty(class, prop, value, plotPos)
+	if prop == "Position" then
+		if typeof(value) == "table" and value.X and value.Y and value.Z then
+			return plotPos + Vector3.new(value.X, value.Y, value.Z)
+		end
+	elseif prop == "Size" or prop == "Orientation" then
+		if typeof(value) == "table" and value.X and value.Y and value.Z then
+			return Vector3.new(value.X, value.Y, value.Z)
+		end
+	elseif prop == "Color" then
+		if typeof(value) == "table" and value.R and value.G and value.B then
+			return Color3.new(value.R, value.G, value.B)
+		end
+	elseif prop == "Material" then
+		if typeof(value) == "string" then
+			return Enum.Material[value]
+		end
+	elseif prop == "MeshId" or prop == "TextureID" then
+		if typeof(value) == "string" then
+			return value
+		end
+	end
+	return value
+end
+ 
+local function CreateObjects(decoded, parent, plotPos)
+	local meshIdFailed = false
+	local meshIdEmpty = false
+	for class, objects in pairs(decoded) do
+		for _, objData in pairs(objects) do
+			local inst
+			if class == "MeshPart" then
+				local meshId = objData.MeshId and ConvertProperty(class, "MeshId", objData.MeshId, plotPos) or ""
+				local collisionFidelity = 0 -- Default value, can be changed if needed
+				local renderFidelity = 0 -- Default value, can be changed if needed
+				if meshId ~= nil and meshId ~= "" then
+					local ok, meshPartOrErr = pcall(function()
+						return InsertService:CreateMeshPartAsync(meshId, collisionFidelity, renderFidelity)
+					end)
+					if ok and meshPartOrErr and typeof(meshPartOrErr) == "Instance" then
+						inst = meshPartOrErr
+					else
+						meshIdFailed = true
+						warn("InsertService:CreateMeshPartAsync failed for MeshId '"..tostring(meshId).."' (collisionFidelity: "..tostring(collisionFidelity)..", renderFidelity: "..tostring(renderFidelity)..") under parent '"..tostring(parent.Name).."' (class: "..class.."): "..tostring(meshPartOrErr))
+						inst = Instance.new("MeshPart")
+						pcall(function()
+							inst:SetAttribute("MeshIdLoadFailed", true)
+						end)
+						-- Fallback: set MeshId property directly so at least the mesh reference is present
+						pcall(function()
+							inst.MeshId = meshId
+						end)
+					end
+				else
+					meshIdFailed = true
+					meshIdEmpty = true
+					warn("MeshPart creation skipped due to empty MeshId under parent '"..tostring(parent.Name).."' (class: "..class..")")
+					inst = Instance.new("MeshPart")
+					pcall(function()
+						inst:SetAttribute("MeshIdLoadFailed", true)
+					end)
+				end
+			else
+				inst = Instance.new(class)
+			end
+			-- Set all properties except MeshId/TextureID for MeshPart (already handled by InsertService)
+			for _, prop in pairs(Properties[class]) do
+				if objData[prop] ~= nil then
+					if class == "MeshPart" and prop == "MeshId" then
+						-- MeshId handled above, but if InsertService failed, set MeshId directly
+						if inst and inst:GetAttribute("MeshIdLoadFailed") and objData.MeshId then
+							local value = ConvertProperty(class, prop, objData[prop], plotPos)
+							pcall(function()
+								inst.MeshId = value
+							end)
+						end
+						continue
+					end
+					if class == "MeshPart" and prop == "TextureID" then
+						-- TextureID handled below
+						continue
+					end
+					local value = ConvertProperty(class, prop, objData[prop], plotPos)
+					pcall(function()
+						inst[prop] = value
+					end)
+				end
+			end
+			inst.Parent = parent
+			-- For MeshPart, try to set TextureID after parenting if available
+			if class == "MeshPart" and objData.TextureID ~= nil then
+				local value = ConvertProperty(class, "TextureID", objData.TextureID, plotPos)
+				local ok, err = pcall(function()
+					inst.TextureID = value
+				end)
+				if not ok then
+					meshIdFailed = true
+					warn("Could not set TextureID on MeshPart '"..inst.Name.."' (value: "..tostring(value)..") under parent '"..tostring(parent.Name).."' (class: "..class.."): "..tostring(err))
+					pcall(function()
+						inst:SetAttribute("MeshIdLoadFailed", true)
+					end)
+				end
+			end
+			if objData.Children then
+				CreateObjects(objData.Children, inst, plotPos)
+			end
+		end
+	end
+	-- Optionally, set an attribute on the parent if any MeshId failed or was empty
+	if meshIdFailed then
+		pcall(function()
+			parent:SetAttribute("AnyMeshIdLoadFailed", true)
+		end)
+	end
+	if meshIdEmpty then
+		pcall(function()
+			parent:SetAttribute("AnyMeshIdEmpty", true)
+		end)
+	end
+end
+ 
+function module.Decode(data, parent)
+	local plotPos = parent.Parent and parent.Parent.Position or Vector3.new(0,0,0)
+	local success, decoded = pcall(function()
+		return HttpService:JSONDecode(data)
+	end)
+	if not success then
+		warn("Failed to decode plot data from JSON: " .. tostring(decoded))
+		return
+	end
+	if typeof(decoded) ~= "table" then
+		warn("Decoded plot data is not a table!")
+		return
+	end
+	CreateObjects(decoded, parent, plotPos)
+end
+ 
+return module
